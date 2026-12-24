@@ -1,0 +1,2 @@
+#!/bin/bash
+exec "$HOME/.local/zig/zig" cc -target aarch64-linux-musl "${@/--target=aarch64-unknown-linux-musl/--target=aarch64-linux-musl}"
