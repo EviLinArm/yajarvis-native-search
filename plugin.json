@@ -1,1 +1,98 @@
-{"id":"native-search","name":"Поиск на Rust","kind":"rust","version":"1.1.6","main":"plugin","api":1,"arch":"arm64","min_core":"0.11.2","category":"info","icon":"search","description":"Веб-поиск, новости с фильтром по дате и чтение HTTPS-страниц.","settings":[{"key":"depth","type":"select","label":"Авточтение страниц","options":["0","1","2","3"],"default":"2"}]}
+{
+  "id": "native-search",
+  "name": "Поиск на Rust",
+  "kind": "rust",
+  "version": "1.2.0",
+  "main": "plugin",
+  "api": 1,
+  "arch": "arm64",
+  "min_core": "0.11.2",
+  "category": "info",
+  "icon": "search",
+  "description": "Веб-поиск, новости с фильтром по дате и чтение HTTPS-страниц.",
+  "settings": [
+    {
+      "key": "depth",
+      "type": "select",
+      "label": "Авточтение страниц",
+      "options": [
+        "0",
+        "1",
+        "2",
+        "3"
+      ],
+      "default": "2"
+    },
+    {
+      "key": "priority",
+      "type": "select",
+      "label": "Приоритетный источник",
+      "options": [
+        "auto",
+        "bing",
+        "brave",
+        "duckduckgo",
+        "freeserp",
+        "mwmbl",
+        "wikipedia",
+        "google news",
+        "bing news"
+      ],
+      "default": "auto"
+    },
+    {
+      "key": "fast_pages",
+      "type": "bool",
+      "label": "Пропускать авточтение при совпадении дат",
+      "default": true
+    },
+    {
+      "key": "bing",
+      "type": "bool",
+      "label": "Bing",
+      "default": true
+    },
+    {
+      "key": "brave",
+      "type": "bool",
+      "label": "Brave",
+      "default": true
+    },
+    {
+      "key": "duckduckgo",
+      "type": "bool",
+      "label": "DuckDuckGo",
+      "default": true
+    },
+    {
+      "key": "freeserp",
+      "type": "bool",
+      "label": "FreeSerp",
+      "default": true
+    },
+    {
+      "key": "mwmbl",
+      "type": "bool",
+      "label": "Mwmbl",
+      "default": true
+    },
+    {
+      "key": "wikipedia",
+      "type": "bool",
+      "label": "Википедия",
+      "default": true
+    },
+    {
+      "key": "bing_news",
+      "type": "bool",
+      "label": "Bing Новости",
+      "default": true
+    },
+    {
+      "key": "google_news",
+      "type": "bool",
+      "label": "Google Новости",
+      "default": true
+    }
+  ]
+}
