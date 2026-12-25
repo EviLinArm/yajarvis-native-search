@@ -48,12 +48,12 @@ def run(command):
             excerpts = [" ".join((row["title"], row.get("excerpt", ""))).casefold()
                         for row in rows[:3] if not row.get("caution")]
             hits.append(sum(all(word in excerpt for word in expected) for excerpt in excerpts))
-            print(json.dumps({"query": query, "returned": counts[-1], "keyword_hits_at_3": hits[-1],
+            print(json.dumps({"query": query, "returned": counts[-1], "answer_hits_at_3": hits[-1],
                               "elapsed_ms": timings[-1],
                               "top_titles": [row["title"] for row in rows[:3]]}, ensure_ascii=False))
 
         print(json.dumps({"queries": len(CASES), "empty": counts.count(0),
-                          "keyword_hits_at_3": sum(hits), "positions": 3 * len(CASES),
+                          "answer_hits_at_3": sum(hits), "positions": 3 * len(CASES),
                           "median_ms": statistics.median(timings)}))
         if any(tool["name"] == "native_quote" for tool in tools):
             phrase = "Beautiful is better than ugly"
