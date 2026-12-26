@@ -242,6 +242,7 @@ impl Http {
         mut form: Option<String>,
         retry: &mut Option<Duration>,
         provider: bool,
+        brave_key: Option<&str>,
     ) -> Result<String> {
         for _ in 0..4 {
             let host = url.host_str().ok_or("host")?;
@@ -262,6 +263,16 @@ impl Http {
             let sending = Instant::now();
             let request = if provider {
                 request.header("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.5")
+            } else {
+                request
+            };
+            let request = if let Some(key) = brave_key {
+                if host != "api.search.brave.com" {
+                    return Err("Неверный адрес Brave Search API".into());
+                }
+                request
+                    .header("X-Subscription-Token", key)
+                    .header("Accept", "application/json")
             } else {
                 request
             };
@@ -293,6 +304,9 @@ impl Http {
                 return Err(format!("HTTP {}", resp.status()));
             }
             if resp.status().is_redirection() {
+                if brave_key.is_some() {
+                    return Err("Brave Search API вернул перенаправление".into());
+                }
                 let next = resp
                     .headers()
                     .get("location")
@@ -320,7 +334,7 @@ impl Http {
         let url = Url::parse(url).map_err(|_| "Неверная ссылка")?;
         timeout(
             Duration::from_secs(3),
-            self.fetch_request(url, None, &mut None, false),
+            self.fetch_request(url, None, &mut None, false, None),
         )
         .await
         .map_err(|_| "Таймаут")?
@@ -447,8 +461,10 @@ fn result_link(u: Url) -> String {
             })
             .and_then(|b| String::from_utf8(b).ok())
             .unwrap_or_default()
-    } else if matches!(u.host_str(), Some("duckduckgo.com" | "html.duckduckgo.com"))
-        && u.path() == "/l/"
+    } else if matches!(
+        u.host_str(),
+        Some("duckduckgo.com" | "html.duckduckgo.com" | "lite.duckduckgo.com")
+    ) && u.path() == "/l/"
     {
         u.query_pairs()
             .find(|(k, _)| k == "uddg")
@@ -484,6 +500,38 @@ fn date_status(row: &Value, days: i64) -> &'static str {
         return "source_period";
     }
     "unknown"
+}
+
+fn lite_results(body: &str) -> Vec<Value> {
+    let doc = Html::parse_document(body);
+    let base = Url::parse("https://lite.duckduckgo.com/").unwrap();
+    let snippet = selector(".result-snippet");
+    doc.select(&selector("a.result-link[href]")).take(15).filter_map(|link| {
+        let url = result_link(base.join(link.attr("href")?).ok()?);
+        let excerpt = link.ancestors().filter_map(ElementRef::wrap)
+            .find(|el| el.value().name() == "tr")
+            .and_then(|row| row.next_siblings().find_map(ElementRef::wrap))
+            .and_then(|row| row.select(&snippet).next())
+            .map(text).unwrap_or_default();
+        Some(json!({"url":url,"title":clip(&text(link),180),"excerpt":clip(&excerpt,500),"engine":"duckduckgo"}))
+    }).collect()
+}
+
+fn brave_results(body: &str) -> Result<Vec<Value>> {
+    let data: Value = serde_json::from_str(body).map_err(|_| "Неверный ответ Brave Search API")?;
+    let mut results = Vec::new();
+    for row in data["web"]["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(10)
+    {
+        if let (Some(url), Some(title)) = (row["url"].as_str(), row["title"].as_str()) {
+            results.push(json!({"url":url,"title":clip(title,180),
+                "excerpt":clip(row["description"].as_str().unwrap_or(""),500),"engine":"brave"}));
+        }
+    }
+    Ok(results)
 }
 
 fn web(body: &str, source: &str) -> Vec<Value> {
@@ -940,7 +988,33 @@ async fn provider(
     q: &str,
     days: i64,
     retry: &mut Option<Duration>,
+    brave_key: Option<&str>,
+    duckduckgo_lite: bool,
 ) -> Result<Vec<Value>> {
+    if let Some(key) = brave_key {
+        let mut url = Url::parse("https://api.search.brave.com/res/v1/web/search").unwrap();
+        url.query_pairs_mut().extend_pairs([
+            ("q", q),
+            ("count", "10"),
+            ("text_decorations", "false"),
+        ]);
+        if let Some(freshness) = match days {
+            1 => Some("pd"),
+            7 => Some("pw"),
+            30 => Some("pm"),
+            365 => Some("py"),
+            _ => None,
+        } {
+            url.query_pairs_mut().append_pair("freshness", freshness);
+        }
+        let body = timeout(
+            Duration::from_secs(8),
+            http.fetch_request(url, None, retry, true, Some(key)),
+        )
+        .await
+        .map_err(|_| "Таймаут")??;
+        return brave_results(&body);
+    }
     if name == "wikipedia" {
         let mut u = Url::parse(
             "https://ru.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=5",
@@ -949,7 +1023,7 @@ async fn provider(
         u.query_pairs_mut().append_pair("srsearch", q);
         let body = timeout(
             Duration::from_secs(8),
-            http.fetch_request(u, None, retry, true),
+            http.fetch_request(u, None, retry, true, None),
         )
         .await
         .map_err(|_| "Таймаут")??;
@@ -988,6 +1062,7 @@ async fn provider(
         "bing" => "https://www.bing.com/search?setlang=ru&adlt=moderate",
         "freeserp" => "https://freeserp.ai/api.php?index=web&size=10",
         "mwmbl" => "https://api.mwmbl.org/api/v2/search/",
+        "duckduckgo" if duckduckgo_lite => "https://lite.duckduckgo.com/lite/?kl=ru-ru",
         _ => "https://html.duckduckgo.com/html/?kl=ru-ru",
     };
     let mut url = Url::parse(base).unwrap();
@@ -1034,7 +1109,7 @@ async fn provider(
         }
     }
     url.query_pairs_mut().append_pair("q", &query);
-    let form = if name == "duckduckgo" {
+    let form = if name == "duckduckgo" && !duckduckgo_lite {
         url.query_pairs_mut().append_pair("b", "");
         let body = url.query().map(str::to_owned);
         url.set_query(None);
@@ -1044,12 +1119,15 @@ async fn provider(
     };
     let body = timeout(
         Duration::from_secs(8),
-        http.fetch_request(url, form, retry, true),
+        http.fetch_request(url, form, retry, true, None),
     )
     .await
     .map_err(|_| "Таймаут")??;
     if name == "duckduckgo" && body.contains("challenge-form") {
         return Err("DuckDuckGo запросил CAPTCHA".into());
+    }
+    if name == "duckduckgo" && duckduckgo_lite {
+        return Ok(lite_results(&body));
     }
     if matches!(name, "freeserp" | "mwmbl") {
         let data: Value = serde_json::from_str(&body).map_err(|_| "Неверный JSON")?;
@@ -1258,10 +1336,30 @@ impl Search {
                 }
                 let query = query.to_owned();
                 let http = Arc::clone(&self.http);
+                let brave_key = (name == "brave")
+                    .then(|| {
+                        settings
+                            .get("brave_api_key")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|key| !key.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .flatten();
+                let duckduckgo_lite = settings.get("duckduckgo_lite") == Some(&Value::Bool(true));
                 pending.insert(name, Instant::now());
                 jobs.spawn(async move {
                     let mut retry = None;
-                    let result = provider(&http, name, &query, days, &mut retry).await;
+                    let result = provider(
+                        &http,
+                        name,
+                        &query,
+                        days,
+                        &mut retry,
+                        brave_key.as_deref(),
+                        duckduckgo_lite,
+                    )
+                    .await;
                     if name == "duckduckgo"
                         && retry.is_none()
                         && result
@@ -1883,6 +1981,19 @@ fn retry_after() {
     assert_eq!(retry_delay(Some("broken")).as_secs(), 300);
     let date = (Utc::now() + chrono::Duration::seconds(60)).to_rfc2822();
     assert!((58..=60).contains(&retry_delay(Some(&date)).as_secs()));
+}
+
+#[test]
+fn parses_lite_and_brave_api_results() {
+    let rows = lite_results(
+        r#"<table><tr><td><a class="result-link" href="/l/?uddg=https%3A%2F%2Fexample.org">Example</a></td></tr>
+        <tr><td class="result-snippet">Example snippet</td></tr></table>"#,
+    );
+    assert_eq!(rows[0]["url"], "https://example.org");
+    assert_eq!(rows[0]["excerpt"], "Example snippet");
+    let rows = brave_results(r#"{"web":{"results":[{"url":"https://example.org","title":"Example","description":"Example snippet"}]}}"#).unwrap();
+    assert_eq!(rows[0]["engine"], "brave");
+    assert_eq!(rows[0]["excerpt"], "Example snippet");
 }
 
 #[test]
