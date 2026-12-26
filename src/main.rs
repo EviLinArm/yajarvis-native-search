@@ -211,8 +211,14 @@ impl Http {
             .resolve(host, addr)
             .pool_max_idle_per_host(1)
             .connect_timeout(Duration::from_secs(3))
-            .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-            .build().map_err(|_| "TLS")?;
+            .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+        let client = if matches!(host, "html.duckduckgo.com" | "lite.duckduckgo.com") {
+            client
+        } else {
+            client.http1_only()
+        }
+        .build()
+        .map_err(|_| "TLS")?;
         eprintln!(
             "native-client host={host} client_us={}",
             building.elapsed().as_micros()
@@ -239,7 +245,6 @@ impl Http {
     async fn fetch_request(
         &self,
         mut url: Url,
-        mut form: Option<String>,
         retry: &mut Option<Duration>,
         provider: bool,
     ) -> Result<String> {
@@ -252,13 +257,7 @@ impl Http {
             let (connection, reused) = self.connection(host).await?;
             let setup_ms = resolving.elapsed().as_millis();
             let client = &connection.client;
-            let request = match form.take() {
-                Some(data) => client
-                    .post(url.clone())
-                    .header("Content-Type", "application/x-www-form-urlencoded")
-                    .body(data),
-                None => client.get(url.clone()),
-            };
+            let request = client.get(url.clone());
             let sending = Instant::now();
             let request = if provider {
                 request.header("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.5")
@@ -278,9 +277,10 @@ impl Http {
                 return Err("Адрес подключения не совпал с проверенным".into());
             }
             eprintln!(
-                "native-http host={host} setup_ms={setup_ms} client_reused={reused} headers_ms={} http={}",
+                "native-http host={host} setup_ms={setup_ms} client_reused={reused} headers_ms={} http={} version={:?}",
                 sending.elapsed().as_millis(),
-                resp.status().as_u16()
+                resp.status().as_u16(),
+                resp.version()
             );
             let retry_after = resp
                 .headers()
@@ -320,7 +320,7 @@ impl Http {
         let url = Url::parse(url).map_err(|_| "Неверная ссылка")?;
         timeout(
             Duration::from_secs(3),
-            self.fetch_request(url, None, &mut None, false),
+            self.fetch_request(url, &mut None, false),
         )
         .await
         .map_err(|_| "Таймаут")?
@@ -965,12 +965,9 @@ async fn provider(
         )
         .unwrap();
         u.query_pairs_mut().append_pair("srsearch", q);
-        let body = timeout(
-            Duration::from_secs(8),
-            http.fetch_request(u, None, retry, true),
-        )
-        .await
-        .map_err(|_| "Таймаут")??;
+        let body = timeout(Duration::from_secs(8), http.fetch_request(u, retry, true))
+            .await
+            .map_err(|_| "Таймаут")??;
         let data: Value = serde_json::from_str(&body).map_err(|_| "Неверный ответ Wiki")?;
         let rows = data["query"]["search"].as_array().ok_or("Ошибка Wiki")?;
         let mut results = Vec::new();
@@ -1006,8 +1003,8 @@ async fn provider(
         "bing" => "https://www.bing.com/search?setlang=ru&adlt=moderate",
         "freeserp" => "https://freeserp.ai/api.php?index=web&size=10",
         "mwmbl" => "https://api.mwmbl.org/api/v2/search/",
-        "duckduckgo" if duckduckgo_lite => "https://lite.duckduckgo.com/lite/?kl=ru-ru",
-        _ => "https://html.duckduckgo.com/html/?kl=ru-ru",
+        "duckduckgo" if duckduckgo_lite => "https://lite.duckduckgo.com/lite/",
+        _ => "https://html.duckduckgo.com/html/",
     };
     let mut url = Url::parse(base).unwrap();
     let mut query = q.to_owned();
@@ -1053,20 +1050,9 @@ async fn provider(
         }
     }
     url.query_pairs_mut().append_pair("q", &query);
-    let form = if name == "duckduckgo" && !duckduckgo_lite {
-        url.query_pairs_mut().append_pair("b", "");
-        let body = url.query().map(str::to_owned);
-        url.set_query(None);
-        body
-    } else {
-        None
-    };
-    let body = timeout(
-        Duration::from_secs(8),
-        http.fetch_request(url, form, retry, true),
-    )
-    .await
-    .map_err(|_| "Таймаут")??;
+    let body = timeout(Duration::from_secs(8), http.fetch_request(url, retry, true))
+        .await
+        .map_err(|_| "Таймаут")??;
     if name == "duckduckgo" && body.contains("challenge-form") {
         return Err("DuckDuckGo запросил CAPTCHA".into());
     }
