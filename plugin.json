@@ -1,15 +1,15 @@
 {
   "id": "native-search",
-  "name": "Поиск на Rust",
+  "name": "Умный веб-поиск",
   "kind": "rust",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "main": "plugin",
   "api": 1,
   "arch": "arm64",
   "min_core": "0.11.2",
   "category": "info",
   "icon": "search",
-  "description": "Веб-поиск, новости с фильтром по дате и чтение HTTPS-страниц.",
+  "description": "Веб-поиск с карточками источников, проверкой дат и режимом официальных сайтов.",
   "settings": [
     {
       "key": "depth",
@@ -93,6 +93,12 @@
       "type": "bool",
       "label": "Google Новости",
       "default": true
+    },
+    {
+      "key": "official_only",
+      "type": "bool",
+      "label": "Только официальные источники",
+      "default": false
     }
   ]
 }
