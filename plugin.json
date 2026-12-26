@@ -100,5 +100,7 @@
       "label": "Только официальные источники",
       "default": false
     }
-  ]
+  ],
+  "author": "an2arch",
+  "homepage": "https://github.com/an2arch/yajarvis-native-search"
 }
