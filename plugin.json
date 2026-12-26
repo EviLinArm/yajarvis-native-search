@@ -2,7 +2,7 @@
   "id": "native-search",
   "name": "Умный веб-поиск",
   "kind": "rust",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "main": "plugin",
   "api": 1,
   "arch": "arm64",
@@ -99,12 +99,6 @@
       "type": "bool",
       "label": "Только официальные источники",
       "default": false
-    },
-    {
-      "key": "brave_api_key",
-      "type": "password",
-      "label": "Ключ Brave Search API",
-      "hint": "Если указан, плагин использует Brave Search API. Пустое поле оставляет поиск через HTML."
     },
     {
       "key": "duckduckgo_lite",

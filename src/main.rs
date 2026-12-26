@@ -242,7 +242,6 @@ impl Http {
         mut form: Option<String>,
         retry: &mut Option<Duration>,
         provider: bool,
-        brave_key: Option<&str>,
     ) -> Result<String> {
         for _ in 0..4 {
             let host = url.host_str().ok_or("host")?;
@@ -263,16 +262,6 @@ impl Http {
             let sending = Instant::now();
             let request = if provider {
                 request.header("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.5")
-            } else {
-                request
-            };
-            let request = if let Some(key) = brave_key {
-                if host != "api.search.brave.com" {
-                    return Err("Неверный адрес Brave Search API".into());
-                }
-                request
-                    .header("X-Subscription-Token", key)
-                    .header("Accept", "application/json")
             } else {
                 request
             };
@@ -304,9 +293,6 @@ impl Http {
                 return Err(format!("HTTP {}", resp.status()));
             }
             if resp.status().is_redirection() {
-                if brave_key.is_some() {
-                    return Err("Brave Search API вернул перенаправление".into());
-                }
                 let next = resp
                     .headers()
                     .get("location")
@@ -334,7 +320,7 @@ impl Http {
         let url = Url::parse(url).map_err(|_| "Неверная ссылка")?;
         timeout(
             Duration::from_secs(3),
-            self.fetch_request(url, None, &mut None, false, None),
+            self.fetch_request(url, None, &mut None, false),
         )
         .await
         .map_err(|_| "Таймаут")?
@@ -515,23 +501,6 @@ fn lite_results(body: &str) -> Vec<Value> {
             .map(text).unwrap_or_default();
         Some(json!({"url":url,"title":clip(&text(link),180),"excerpt":clip(&excerpt,500),"engine":"duckduckgo"}))
     }).collect()
-}
-
-fn brave_results(body: &str) -> Result<Vec<Value>> {
-    let data: Value = serde_json::from_str(body).map_err(|_| "Неверный ответ Brave Search API")?;
-    let mut results = Vec::new();
-    for row in data["web"]["results"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .take(10)
-    {
-        if let (Some(url), Some(title)) = (row["url"].as_str(), row["title"].as_str()) {
-            results.push(json!({"url":url,"title":clip(title,180),
-                "excerpt":clip(row["description"].as_str().unwrap_or(""),500),"engine":"brave"}));
-        }
-    }
-    Ok(results)
 }
 
 fn web(body: &str, source: &str) -> Vec<Value> {
@@ -988,33 +957,8 @@ async fn provider(
     q: &str,
     days: i64,
     retry: &mut Option<Duration>,
-    brave_key: Option<&str>,
     duckduckgo_lite: bool,
 ) -> Result<Vec<Value>> {
-    if let Some(key) = brave_key {
-        let mut url = Url::parse("https://api.search.brave.com/res/v1/web/search").unwrap();
-        url.query_pairs_mut().extend_pairs([
-            ("q", q),
-            ("count", "10"),
-            ("text_decorations", "false"),
-        ]);
-        if let Some(freshness) = match days {
-            1 => Some("pd"),
-            7 => Some("pw"),
-            30 => Some("pm"),
-            365 => Some("py"),
-            _ => None,
-        } {
-            url.query_pairs_mut().append_pair("freshness", freshness);
-        }
-        let body = timeout(
-            Duration::from_secs(8),
-            http.fetch_request(url, None, retry, true, Some(key)),
-        )
-        .await
-        .map_err(|_| "Таймаут")??;
-        return brave_results(&body);
-    }
     if name == "wikipedia" {
         let mut u = Url::parse(
             "https://ru.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=5",
@@ -1023,7 +967,7 @@ async fn provider(
         u.query_pairs_mut().append_pair("srsearch", q);
         let body = timeout(
             Duration::from_secs(8),
-            http.fetch_request(u, None, retry, true, None),
+            http.fetch_request(u, None, retry, true),
         )
         .await
         .map_err(|_| "Таймаут")??;
@@ -1119,7 +1063,7 @@ async fn provider(
     };
     let body = timeout(
         Duration::from_secs(8),
-        http.fetch_request(url, form, retry, true, None),
+        http.fetch_request(url, form, retry, true),
     )
     .await
     .map_err(|_| "Таймаут")??;
@@ -1336,30 +1280,12 @@ impl Search {
                 }
                 let query = query.to_owned();
                 let http = Arc::clone(&self.http);
-                let brave_key = (name == "brave")
-                    .then(|| {
-                        settings
-                            .get("brave_api_key")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|key| !key.is_empty())
-                            .map(str::to_owned)
-                    })
-                    .flatten();
                 let duckduckgo_lite = settings.get("duckduckgo_lite") == Some(&Value::Bool(true));
                 pending.insert(name, Instant::now());
                 jobs.spawn(async move {
                     let mut retry = None;
-                    let result = provider(
-                        &http,
-                        name,
-                        &query,
-                        days,
-                        &mut retry,
-                        brave_key.as_deref(),
-                        duckduckgo_lite,
-                    )
-                    .await;
+                    let result =
+                        provider(&http, name, &query, days, &mut retry, duckduckgo_lite).await;
                     if name == "duckduckgo"
                         && retry.is_none()
                         && result
@@ -1984,15 +1910,12 @@ fn retry_after() {
 }
 
 #[test]
-fn parses_lite_and_brave_api_results() {
+fn parses_lite_results() {
     let rows = lite_results(
         r#"<table><tr><td><a class="result-link" href="/l/?uddg=https%3A%2F%2Fexample.org">Example</a></td></tr>
         <tr><td class="result-snippet">Example snippet</td></tr></table>"#,
     );
     assert_eq!(rows[0]["url"], "https://example.org");
-    assert_eq!(rows[0]["excerpt"], "Example snippet");
-    let rows = brave_results(r#"{"web":{"results":[{"url":"https://example.org","title":"Example","description":"Example snippet"}]}}"#).unwrap();
-    assert_eq!(rows[0]["engine"], "brave");
     assert_eq!(rows[0]["excerpt"], "Example snippet");
 }
 
