@@ -813,6 +813,17 @@ fn collapse_copies(rows: &mut Vec<Value>) {
     });
 }
 
+fn quoted_query(query: &str) -> Option<&str> {
+    let query = query.trim();
+    [('"', '"'), ('«', '»'), ('“', '”')]
+        .into_iter()
+        .find_map(|(open, close)| {
+            let phrase = query.strip_prefix(open)?.strip_suffix(close)?.trim();
+            (!phrase.contains([open, close]) && phrase.chars().any(char::is_alphanumeric))
+                .then_some(phrase)
+        })
+}
+
 fn phrase_excerpt<'a>(text: &'a str, phrase: &str) -> Option<&'a str> {
     let split = |c: char| !c.is_alphanumeric();
     let phrase: Vec<_> = phrase
@@ -1584,8 +1595,18 @@ impl Plugin for Search {
             if !tool {
                 return Ok(Value::Null);
             }
-            let a = &p["arguments"];
-            match p["name"].as_str() {
+            let mut a = &p["arguments"];
+            let mut name = p["name"].as_str();
+            let quote;
+            if name == Some("native_search")
+                && a["category"] != "news"
+                && let Some(phrase) = a["query"].as_str().and_then(quoted_query)
+            {
+                quote = json!({"phrase":phrase,"official_only":a["official_only"]});
+                a = &quote;
+                name = Some("native_quote");
+            }
+            match name {
                 Some("native_search") => self.search(a, None).await,
                 Some("native_quote") => {
                     let phrase = a["phrase"].as_str().unwrap_or("").trim();
@@ -1593,11 +1614,7 @@ impl Plugin for Search {
                     let url = a["url"].as_str().unwrap_or("").trim();
                     if phrase.chars().count() > 160
                         || subject.chars().count() > 100
-                        || phrase
-                            .split(|c: char| !c.is_alphanumeric())
-                            .filter(|w| !w.is_empty())
-                            .count()
-                            < 1
+                        || !phrase.chars().any(char::is_alphanumeric)
                     {
                         return Err(
                             "Нужен известный фрагмент от одного слова, до 160 символов".into()
@@ -1616,8 +1633,11 @@ impl Plugin for Search {
                         return Ok(result);
                     }
                     let query = format!("{subject} \"{}\"", phrase.replace('"', " "));
-                    self.search(&json!({"query":query,"subject":""}), Some(phrase))
-                        .await
+                    self.search(
+                        &json!({"query":query,"official_only":a["official_only"]}),
+                        Some(phrase),
+                    )
+                    .await
                 }
                 Some("native_read") => {
                     let url = a["url"].as_str().ok_or("Нужна ссылка")?;
@@ -1781,6 +1801,9 @@ fn copied_headlines_do_not_confirm_a_date_twice() {
 
 #[test]
 fn phrase_evidence_requires_contiguous_whole_words() {
+    assert_eq!(quoted_query(" «цитата» "), Some("цитата"));
+    assert_eq!(quoted_query("статья «Цитата»"), None);
+    assert_eq!(quoted_query("\"первое\" \"второе\""), None);
     assert_eq!(
         phrase_excerpt("Это известная цитата", "цитата"),
         Some("цитата")
