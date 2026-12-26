@@ -53,5 +53,3 @@ subject: Python
 cargo test --locked --offline
 CARGO_NET_OFFLINE=true ./build.sh
 ```
-
-Для публикации версии используйте `./scripts/release.sh 1.6.0`. Скрипт проверяет версию манифеста, собирает `jarvis-plugin-arm64.zip` и создаёт или обновляет тот же GitHub Release.
