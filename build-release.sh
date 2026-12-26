@@ -1,24 +1,8 @@
-#!/bin/sh
+#!/bin/bash
 set -eu
 cd "$(dirname "$0")"
 mkdir -p dist target/release-tools
-cat > target/release-tools/cc <<'CC'
-#!/bin/bash
-args=()
-for arg in "$@"; do
-    case "$arg" in
-        --target=aarch64-unknown-linux-musl) arg=--target=aarch64-linux-musl ;;
-    esac
-    args+=("$arg")
-done
-# The target name used by Cargo is not a valid Zig target spelling.
-exec "${ZIG:-zig}" cc -target aarch64-linux-musl "${args[@]}"
-CC
-chmod +x target/release-tools/cc
-export CC_aarch64_unknown_linux_musl="$PWD/target/release-tools/cc"
-export AR_aarch64_unknown_linux_musl=ar
-export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
-export ZIG_GLOBAL_CACHE_DIR=${ZIG_GLOBAL_CACHE_DIR:-/tmp/native-zig}
+source scripts/arm64-env.sh
 cargo build --locked --release --target aarch64-unknown-linux-musl
 python3 - <<'PY'
 import json

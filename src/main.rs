@@ -1,6 +1,6 @@
 use chrono::{DateTime, NaiveDate, Utc};
+use futures_util::StreamExt;
 use jarvis_plugin_sdk::{Map, Plugin, Response, Value, json, process};
-use reqwest::{Url, redirect::Policy};
 use scraper::{ElementRef, Html, Selector};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -12,6 +12,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{task::JoinSet, time::timeout};
+use url::Url;
+use wreq::redirect::Policy;
+use wreq_util::Profile;
 type Result<T> = std::result::Result<T, String>;
 struct Search {
     depth: AtomicUsize,
@@ -22,13 +25,13 @@ struct Search {
 }
 #[derive(Default)]
 struct Http {
-    clients: Mutex<HashMap<String, Connection>>,
+    clients: Mutex<HashMap<(String, bool), Connection>>,
 }
 
 #[derive(Clone)]
 struct Connection {
     ip: IpAddr,
-    client: reqwest::Client,
+    client: wreq::Client,
     created: Instant,
 }
 fn clean(text: &str) -> String {
@@ -187,12 +190,13 @@ fn retry_delay(header: Option<&str>) -> Duration {
     Duration::from_secs(seconds.clamp(1, u32::MAX.into()))
 }
 impl Http {
-    async fn connection(&self, host: &str) -> Result<(Connection, bool)> {
+    async fn connection(&self, host: &str, browser: bool) -> Result<(Connection, bool)> {
+        let key = (host.to_owned(), browser);
         if let Some(connection) = self
             .clients
             .lock()
             .unwrap()
-            .get(host)
+            .get(&key)
             .filter(|connection| connection.created.elapsed() < Duration::from_secs(60))
             .cloned()
         {
@@ -205,22 +209,24 @@ impl Http {
             .find(|a| public(a.ip()))
             .ok_or("Адрес недоступен")?;
         let building = Instant::now();
-        let client = reqwest::Client::builder()
+        let mut client = wreq::Client::builder()
             .no_proxy()
             .redirect(Policy::none())
-            .resolve(host, addr)
+            .resolve(host.to_owned(), addr)
             .pool_max_idle_per_host(1)
-            .connect_timeout(Duration::from_secs(3))
-            .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
-        let client = if matches!(host, "html.duckduckgo.com" | "lite.duckduckgo.com") {
-            client
+            .connect_timeout(Duration::from_secs(3));
+        if browser {
+            client = client.emulation(Profile::Chrome146);
         } else {
-            client.http1_only()
+            client = client
+                .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+            if !matches!(host, "html.duckduckgo.com" | "lite.duckduckgo.com") {
+                client = client.http1_only();
+            }
         }
-        .build()
-        .map_err(|_| "TLS")?;
+        let client = client.build().map_err(|_| "TLS")?;
         eprintln!(
-            "native-client host={host} client_us={}",
+            "native-client host={host} browser={browser} client_us={}",
             building.elapsed().as_micros()
         );
         let connection = Connection {
@@ -238,7 +244,7 @@ impl Http {
                 clients.remove(&oldest);
             }
         }
-        clients.insert(host.to_owned(), connection.clone());
+        clients.insert(key, connection.clone());
         Ok((connection, false))
     }
 
@@ -254,17 +260,17 @@ impl Http {
                 return Err("Только публичные HTTPS-ссылки".into());
             }
             let resolving = Instant::now();
-            let (connection, reused) = self.connection(host).await?;
+            let (connection, reused) = self.connection(host, !provider).await?;
             let setup_ms = resolving.elapsed().as_millis();
             let client = &connection.client;
-            let request = client.get(url.clone());
+            let request = client.get(url.as_str());
             let sending = Instant::now();
             let request = if provider {
                 request.header("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.5")
             } else {
                 request
             };
-            let mut resp = request.send().await.map_err(|e| {
+            let resp = request.send().await.map_err(|e| {
                 if e.is_timeout() {
                     "Таймаут подключения"
                 } else if e.is_connect() {
@@ -305,7 +311,9 @@ impl Http {
                 return Err(format!("HTTP {}", resp.status()));
             }
             let mut data = Vec::new();
-            while let Some(chunk) = resp.chunk().await.map_err(|_| "Обрыв ответа")? {
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|_| "Обрыв ответа")?;
                 const LIMIT: usize = 1024 * 1024;
                 data.extend_from_slice(&chunk[..chunk.len().min(LIMIT - data.len())]);
                 if data.len() == LIMIT {

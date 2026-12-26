@@ -1,0 +1,11 @@
+#!/bin/bash
+zig_bin=${ZIG:-$HOME/.local/zig/zig}
+[ -x "$zig_bin" ] || zig_bin=zig
+args=()
+for arg in "$@"; do
+    case "$arg" in
+        --target=aarch64-unknown-linux-musl) arg=--target=aarch64-linux-musl ;;
+    esac
+    args+=("$arg")
+done
+exec "$zig_bin" c++ -target aarch64-linux-musl "${args[@]}"

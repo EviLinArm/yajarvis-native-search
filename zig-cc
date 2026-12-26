@@ -1,2 +1,11 @@
 #!/bin/bash
-exec "$HOME/.local/zig/zig" cc -target aarch64-linux-musl "${@/--target=aarch64-unknown-linux-musl/--target=aarch64-linux-musl}"
+zig_bin=${ZIG:-$HOME/.local/zig/zig}
+[ -x "$zig_bin" ] || zig_bin=zig
+args=()
+for arg in "$@"; do
+    case "$arg" in
+        --target=aarch64-unknown-linux-musl) arg=--target=aarch64-linux-musl ;;
+    esac
+    args+=("$arg")
+done
+exec "$zig_bin" cc -target aarch64-linux-musl "${args[@]}"
