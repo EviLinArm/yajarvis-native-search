@@ -13,9 +13,13 @@ use std::{
 };
 use tokio::{task::JoinSet, time::timeout};
 use url::Url;
-use wreq::redirect::Policy;
+use wreq::{
+    header::{HeaderMap, HeaderValue},
+    redirect::Policy,
+};
 use wreq_util::Profile;
 type Result<T> = std::result::Result<T, String>;
+const BRAVE_API_HOST: &str = "api.search.brave.com";
 struct Search {
     depth: AtomicUsize,
     settings: Mutex<Map<String, Value>>,
@@ -189,6 +193,33 @@ fn retry_delay(header: Option<&str>) -> Duration {
         .unwrap_or(300);
     Duration::from_secs(seconds.clamp(1, u32::MAX.into()))
 }
+
+fn brave_retry_after(headers: &HeaderMap) -> Option<&str> {
+    let values = |name| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .split(',')
+            .map(str::trim)
+    };
+    // Only active, exhausted windows contribute to the wait. A zero limit means unlimited.
+    values("x-ratelimit-limit")
+        .zip(values("x-ratelimit-remaining"))
+        .zip(values("x-ratelimit-reset"))
+        .filter(|((limit, remaining), _)| {
+            limit.parse::<u64>().is_ok_and(|n| n > 0) && *remaining == "0"
+        })
+        .filter_map(|(_, reset)| Some((reset.parse::<u64>().ok()?, reset)))
+        .max_by_key(|(seconds, _)| *seconds)
+        .map(|(_, reset)| reset)
+        .or_else(|| {
+            values("x-ratelimit-reset")
+                .next()
+                .filter(|reset| !reset.is_empty())
+        })
+}
+
 impl Http {
     async fn connection(&self, host: &str, browser: bool) -> Result<(Connection, bool)> {
         let key = (host.to_owned(), browser);
@@ -253,11 +284,15 @@ impl Http {
         mut url: Url,
         retry: &mut Option<Duration>,
         provider: bool,
+        brave_key: Option<&str>,
     ) -> Result<String> {
         for _ in 0..4 {
             let host = url.host_str().ok_or("host")?;
             if !allowed_url(&url) {
                 return Err("Только публичные HTTPS-ссылки".into());
+            }
+            if brave_key.is_some() && host != BRAVE_API_HOST {
+                return Err("Неверный адрес Brave Search API".into());
             }
             let resolving = Instant::now();
             let (connection, reused) = self.connection(host, !provider).await?;
@@ -267,6 +302,16 @@ impl Http {
             let sending = Instant::now();
             let request = if provider {
                 request.header("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.5")
+            } else {
+                request
+            };
+            let request = if let Some(key) = brave_key {
+                let mut token = HeaderValue::from_str(key)
+                    .map_err(|_| "Неверный формат ключа Brave Search API")?;
+                token.set_sensitive(true);
+                request
+                    .header("X-Subscription-Token", token)
+                    .header("Accept", "application/json")
             } else {
                 request
             };
@@ -295,10 +340,18 @@ impl Http {
             if resp.status().as_u16() == 429
                 || (!resp.status().is_success() && retry_after.is_some())
             {
+                let retry_after = if brave_key.is_some() && resp.status().as_u16() == 429 {
+                    brave_retry_after(resp.headers()).or(retry_after)
+                } else {
+                    retry_after
+                };
                 *retry = Some(retry_delay(retry_after));
                 return Err(format!("HTTP {}", resp.status()));
             }
             if resp.status().is_redirection() {
+                if brave_key.is_some() {
+                    return Err("Brave Search API вернул перенаправление".into());
+                }
                 let next = resp
                     .headers()
                     .get("location")
@@ -328,7 +381,7 @@ impl Http {
         let url = Url::parse(url).map_err(|_| "Неверная ссылка")?;
         timeout(
             Duration::from_secs(3),
-            self.fetch_request(url, &mut None, false),
+            self.fetch_request(url, &mut None, false, None),
         )
         .await
         .map_err(|_| "Таймаут")?
@@ -951,9 +1004,60 @@ fn rank_russian(groups: Vec<Vec<Value>>, terms: &[String]) -> Vec<Value> {
     ranked.into_iter().map(|(_, row)| row).collect()
 }
 
-fn pause_key(source: &str) -> &str {
+fn brave_api_key(settings: &Map<String, Value>) -> Option<&str> {
+    settings
+        .get("brave_api_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+}
+
+fn brave_api_url(query: &str, days: i64) -> Url {
+    let mut url = Url::parse("https://api.search.brave.com/res/v1/web/search").unwrap();
+    url.query_pairs_mut().extend_pairs([
+        ("q", query),
+        ("count", "10"),
+        ("text_decorations", "false"),
+    ]);
+    let freshness = match days {
+        1 => Some("pd"),
+        7 => Some("pw"),
+        30 => Some("pm"),
+        365 => Some("py"),
+        _ => None,
+    };
+    if let Some(freshness) = freshness {
+        url.query_pairs_mut().append_pair("freshness", freshness);
+    }
+    url
+}
+
+fn brave_results(body: &str) -> Result<Vec<Value>> {
+    let data: Value = serde_json::from_str(body).map_err(|_| "Неверный ответ Brave Search API")?;
+    if !data.is_object() || data["type"] == "ErrorResponse" {
+        return Err("Неверный ответ Brave Search API".into());
+    }
+    Ok(data["web"]["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            Some(json!({
+                "url": row["url"].as_str()?,
+                "title": clip(row["title"].as_str()?, 180),
+                "excerpt": clip(row["description"].as_str().unwrap_or(""), 500),
+                "engine": "brave"
+            }))
+        })
+        .take(10)
+        .collect())
+}
+
+fn pause_key(source: &str, brave_api_enabled: bool) -> &str {
     if source.starts_with("bing") {
         "bing"
+    } else if source == "brave" && brave_api_enabled {
+        "brave_api"
     } else {
         source
     }
@@ -966,16 +1070,31 @@ async fn provider(
     days: i64,
     retry: &mut Option<Duration>,
     duckduckgo_lite: bool,
+    brave_key: Option<&str>,
 ) -> Result<Vec<Value>> {
+    if name == "brave"
+        && let Some(key) = brave_key
+    {
+        let body = timeout(
+            Duration::from_secs(8),
+            http.fetch_request(brave_api_url(q, days), retry, true, Some(key)),
+        )
+        .await
+        .map_err(|_| "Таймаут")??;
+        return brave_results(&body);
+    }
     if name == "wikipedia" {
         let mut u = Url::parse(
             "https://ru.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=5",
         )
         .unwrap();
         u.query_pairs_mut().append_pair("srsearch", q);
-        let body = timeout(Duration::from_secs(8), http.fetch_request(u, retry, true))
-            .await
-            .map_err(|_| "Таймаут")??;
+        let body = timeout(
+            Duration::from_secs(8),
+            http.fetch_request(u, retry, true, None),
+        )
+        .await
+        .map_err(|_| "Таймаут")??;
         let data: Value = serde_json::from_str(&body).map_err(|_| "Неверный ответ Wiki")?;
         let rows = data["query"]["search"].as_array().ok_or("Ошибка Wiki")?;
         let mut results = Vec::new();
@@ -1058,9 +1177,12 @@ async fn provider(
         }
     }
     url.query_pairs_mut().append_pair("q", &query);
-    let body = timeout(Duration::from_secs(8), http.fetch_request(url, retry, true))
-        .await
-        .map_err(|_| "Таймаут")??;
+    let body = timeout(
+        Duration::from_secs(8),
+        http.fetch_request(url, retry, true, None),
+    )
+    .await
+    .map_err(|_| "Таймаут")??;
     if name == "duckduckgo" && body.contains("challenge-form") {
         return Err("DuckDuckGo запросил CAPTCHA".into());
     }
@@ -1106,6 +1228,7 @@ impl Search {
             return Err("Нужен короткий запрос".into());
         }
         let settings = self.settings.lock().unwrap().clone();
+        let brave_key = brave_api_key(&settings);
         let kind = question_type(q, a["fact"].as_str());
         let official = official_domains(q);
         let official_only = a["official_only"].as_bool().unwrap_or(false)
@@ -1266,7 +1389,7 @@ impl Search {
                     .paused
                     .lock()
                     .unwrap()
-                    .get(pause_key(name))
+                    .get(pause_key(name, brave_key.is_some()))
                     .and_then(|until| until.checked_duration_since(Instant::now()))
                 {
                     status[name] = json!({"status":"paused","retry_in_seconds":wait.as_secs()+1});
@@ -1274,12 +1397,21 @@ impl Search {
                 }
                 let query = query.to_owned();
                 let http = Arc::clone(&self.http);
+                let provider_brave_key = brave_key.filter(|_| name == "brave").map(str::to_owned);
                 let duckduckgo_lite = settings.get("duckduckgo_lite") == Some(&Value::Bool(true));
                 pending.insert(name, Instant::now());
                 jobs.spawn(async move {
                     let mut retry = None;
-                    let result =
-                        provider(&http, name, &query, days, &mut retry, duckduckgo_lite).await;
+                    let result = provider(
+                        &http,
+                        name,
+                        &query,
+                        days,
+                        &mut retry,
+                        duckduckgo_lite,
+                        provider_brave_key.as_deref(),
+                    )
+                    .await;
                     if name == "duckduckgo"
                         && retry.is_none()
                         && result
@@ -1385,7 +1517,7 @@ impl Search {
                     self.paused
                         .lock()
                         .unwrap()
-                        .insert(pause_key(name), Instant::now() + wait);
+                        .insert(pause_key(name, brave_key.is_some()), Instant::now() + wait);
                     detail["retry_in_seconds"] = json!(wait.as_secs());
                 }
                 eprintln!("native-provider source={name:?} {detail}");
@@ -1643,7 +1775,11 @@ impl Plugin for Search {
                 .min(3),
             Ordering::Relaxed,
         );
-        *self.settings.lock().unwrap() = s;
+        let mut settings = self.settings.lock().unwrap();
+        if brave_api_key(&settings) != brave_api_key(&s) {
+            self.paused.lock().unwrap().remove(pause_key("brave", true));
+        }
+        *settings = s;
     }
     fn tools(&self) -> Vec<Value> {
         vec![
@@ -1739,6 +1875,66 @@ async fn main() -> std::io::Result<()> {
         Ok(Box::new(plugin))
     })
     .await
+}
+
+#[test]
+fn brave_api_search_settings_and_response() {
+    let mut settings = Map::new();
+    assert_eq!(brave_api_key(&settings), None);
+    settings.insert("brave_api_key".into(), json!("   "));
+    assert_eq!(brave_api_key(&settings), None);
+    settings.insert("brave_api_key".into(), json!(" sample-token "));
+    assert_eq!(brave_api_key(&settings), Some("sample-token"));
+
+    let query = "\"точная фраза\" + Rust";
+    let url = brave_api_url(query, 7);
+    assert_eq!(url.host_str(), Some(BRAVE_API_HOST));
+    let params: HashMap<_, _> = url.query_pairs().collect();
+    assert_eq!(params["q"], query);
+    assert_eq!(params["freshness"], "pw");
+    assert!(
+        !brave_api_url(query, 0)
+            .query_pairs()
+            .any(|(key, _)| key == "freshness")
+    );
+
+    let rows = brave_results(
+        r#"{"web":{"results":[{"url":"https://example.org","title":"Example","description":"Example snippet"}]}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        [
+            json!({"url":"https://example.org","title":"Example","excerpt":"Example snippet","engine":"brave"})
+        ]
+    );
+    assert!(brave_results(r#"{"type":"search"}"#).unwrap().is_empty());
+    assert!(brave_results(r#"{"type":"ErrorResponse"}"#).is_err());
+}
+
+#[test]
+fn brave_api_rate_limit_waits_for_exhausted_windows() {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-ratelimit-limit", HeaderValue::from_static("1, 0, 100"));
+    headers.insert("x-ratelimit-remaining", HeaderValue::from_static("0, 0, 0"));
+    headers.insert("x-ratelimit-reset", HeaderValue::from_static("1, 86400, 2"));
+    assert_eq!(brave_retry_after(&headers), Some("2"));
+    headers.insert(
+        "x-ratelimit-limit",
+        HeaderValue::from_static("1, 1000, 100"),
+    );
+    assert_eq!(brave_retry_after(&headers), Some("86400"));
+    assert_ne!(pause_key("brave", true), pause_key("brave", false));
+}
+
+#[tokio::test]
+async fn brave_api_key_is_rejected_for_other_hosts() {
+    let url = Url::parse("https://example.org/").unwrap();
+    let error = Http::default()
+        .fetch_request(url, &mut None, true, Some("sample-token"))
+        .await
+        .unwrap_err();
+    assert_eq!(error, "Неверный адрес Brave Search API");
 }
 
 #[test]

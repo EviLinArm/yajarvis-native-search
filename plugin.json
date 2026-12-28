@@ -59,6 +59,13 @@
       "default": true
     },
     {
+      "key": "brave_api_key",
+      "type": "password",
+      "label": "Ключ Brave Search API",
+      "hint": "Необязательно. Оставьте поле пустым для поиска через сайт Brave.",
+      "default": ""
+    },
+    {
       "key": "duckduckgo",
       "type": "bool",
       "label": "DuckDuckGo",
